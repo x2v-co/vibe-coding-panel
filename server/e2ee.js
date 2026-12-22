@@ -21,6 +21,7 @@ const HOP_BY_HOP = new Set([
   'connection', 'content-length', 'keep-alive', 'proxy-authenticate', 'proxy-authorization',
   'te', 'trailer', 'transfer-encoding', 'upgrade', 'host',
 ]);
+const REPLAY_WINDOW_SIZE = 256;
 
 export async function loadOrCreateE2EEIdentity(filePath) {
   if (filePath) {
@@ -78,8 +79,14 @@ function buildInternalHeaders(outerReq, innerHeaders = {}, apiPort) {
   return headers;
 }
 
-function dispatchLocalHttp({ apiPort, method, path: targetPath, headers, bodyBytes }) {
+function dispatchLocalHttp({ apiPort, method, path: targetPath, headers, bodyBytes, onAbort }) {
   return new Promise((resolve, reject) => {
+    let settled = false;
+    const finish = (fn, value) => {
+      if (settled) return;
+      settled = true;
+      fn(value);
+    };
     const req = http.request({ host: '127.0.0.1', port: apiPort, method, path: targetPath, headers }, (res) => {
       const chunks = [];
       res.on('data', (chunk) => chunks.push(chunk));
@@ -91,16 +98,22 @@ function dispatchLocalHttp({ apiPort, method, path: targetPath, headers, bodyByt
           if (HOP_BY_HOP.has(key.toLowerCase()) || value === undefined) continue;
           responseHeaders[key] = value;
         }
-        resolve({
+        finish(resolve, {
           status: res.statusCode || 500,
           headers: responseHeaders,
           setCookie,
           bodyBase64: body.length ? body.toString('base64') : '',
         });
       });
-      res.on('error', reject);
+      res.on('error', (error) => finish(reject, error));
     });
-    req.on('error', reject);
+    req.on('error', (error) => finish(reject, error));
+    if (onAbort) {
+      onAbort(() => {
+        req.destroy();
+        finish(reject, Object.assign(new Error('Client disconnected'), { status: 499, code: 'CLIENT_CLOSED' }));
+      });
+    }
     if (bodyBytes?.length) req.write(bodyBytes);
     req.end();
   });
@@ -160,7 +173,8 @@ export class E2EESessionManager {
     this.sessions.set(sessionId, {
       sessionId,
       keys,
-      lastClientSeq: 0,
+      clientMaxSeq: 0,
+      clientSeen: new Set(),
       serverSeq: 0,
       createdAt: now,
       lastUsedAt: now,
@@ -186,11 +200,23 @@ export class E2EESessionManager {
 
   async decryptClientFrame(frame) {
     const session = this.getSession(frame?.sid);
-    if (!Number.isInteger(frame?.seq) || frame.seq <= session.lastClientSeq) {
-      throw Object.assign(new Error('Replayed or out-of-order E2EE frame'), { status: 409, code: 'E2EE_REPLAY' });
+    const seq = frame?.seq;
+    if (!Number.isInteger(seq) || seq < 1) {
+      throw Object.assign(new Error('Invalid E2EE sequence'), { status: 400, code: 'E2EE_INVALID_SEQ' });
+    }
+    const minAccepted = session.clientMaxSeq - REPLAY_WINDOW_SIZE + 1;
+    if (seq < minAccepted || session.clientSeen.has(seq)) {
+      throw Object.assign(new Error('Replayed or expired E2EE frame'), { status: 409, code: 'E2EE_REPLAY' });
     }
     const payload = await decryptFrame(session.keys.c2s, frame, { sid: session.sessionId, dir: 'c2s' });
-    session.lastClientSeq = frame.seq;
+    session.clientSeen.add(seq);
+    if (seq > session.clientMaxSeq) {
+      session.clientMaxSeq = seq;
+      const floor = session.clientMaxSeq - REPLAY_WINDOW_SIZE + 1;
+      for (const seenSeq of session.clientSeen) {
+        if (seenSeq < floor) session.clientSeen.delete(seenSeq);
+      }
+    }
     return { session, payload };
   }
 
@@ -224,8 +250,28 @@ export function installE2EERoutes(app, { manager, getApiPort }) {
       const targetPath = safeInternalPath(payload.path);
       const apiPort = getApiPort();
       const headers = buildInternalHeaders(req, payload.headers, apiPort);
-      const bodyBytes = payload.bodyBase64 ? Buffer.from(String(payload.bodyBase64), 'base64') : undefined;
-      const innerResponse = await dispatchLocalHttp({ apiPort, method, path: targetPath, headers, bodyBytes });
+      const bodyBytes = typeof payload.bodyText === 'string'
+        ? Buffer.from(payload.bodyText, 'utf8')
+        : payload.bodyBase64
+          ? Buffer.from(String(payload.bodyBase64), 'base64')
+          : undefined;
+      let cancelLocal = null;
+      const onClose = () => { if (!res.writableEnded && cancelLocal) cancelLocal(); };
+      res.once('close', onClose);
+      let innerResponse;
+      try {
+        innerResponse = await dispatchLocalHttp({
+          apiPort,
+          method,
+          path: targetPath,
+          headers,
+          bodyBytes,
+          onAbort: (fn) => { cancelLocal = fn; },
+        });
+      } finally {
+        res.off('close', onClose);
+      }
+      if (res.writableEnded) return;
       if (innerResponse.setCookie) res.setHeader('Set-Cookie', innerResponse.setCookie);
       const encrypted = await manager.encryptServerPayload(session, {
         status: innerResponse.status,
@@ -234,6 +280,7 @@ export function installE2EERoutes(app, { manager, getApiPort }) {
       });
       res.set('Cache-Control', 'no-store').type(E2EE_CONTENT_TYPE).json(encrypted);
     } catch (error) {
+      if (res.writableEnded || error.code === 'CLIENT_CLOSED') return;
       const status = error.status || 400;
       res.status(status).json({ code: error.code || 'E2EE_RPC_FAILED', error: error.message || 'E2EE RPC failed' });
     }

@@ -7,6 +7,7 @@ const nativeEventSource = window.EventSource;
 const routeEvents = new EventTarget();
 const E2EE_PROTOCOL = 'vibe-e2ee-v1';
 const E2EE_VERSION = 1;
+const E2EE_REPLAY_WINDOW = 256;
 const E2EE_BYPASS_PATHS = new Set(['/api/health', '/api/e2ee/handshake', '/api/relay-tickets', '/api/relay-authorize']);
 const FINGERPRINT_ALPHABET = '23456789ABCDEFGHJKLMNPQRSTUVWXYZ';
 const textEncoder = new TextEncoder();
@@ -126,11 +127,20 @@ async function decryptFrame(session, frame) {
         throw new Error('加密响应帧无效，连接已中止');
     }
     const seq = Number(frame.seq);
-    if (!Number.isInteger(seq) || seq <= session.lastServerSeq) {
-        throw new Error('检测到重放或乱序加密帧，连接已中止');
+    const minAccepted = session.serverMaxSeq - E2EE_REPLAY_WINDOW + 1;
+    if (!Number.isInteger(seq) || seq < 1 || seq < minAccepted || session.serverSeen.has(seq)) {
+        throw new Error('检测到重放或过期加密帧，连接已中止');
     }
     const plaintext = await globalThis.crypto.subtle.decrypt({ name: 'AES-GCM', iv: fromBase64Url(String(frame.iv || '')), additionalData: frameAad(session.sessionId, 's2c', seq) }, session.s2c, fromBase64Url(String(frame.ct || '')));
-    session.lastServerSeq = seq;
+    session.serverSeen.add(seq);
+    if (seq > session.serverMaxSeq) {
+        session.serverMaxSeq = seq;
+        const floor = session.serverMaxSeq - E2EE_REPLAY_WINDOW + 1;
+        for (const seenSeq of session.serverSeen) {
+            if (seenSeq < floor)
+                session.serverSeen.delete(seenSeq);
+        }
+    }
     e2eeState.framesDecrypted += 1;
     publishE2EEState();
     return JSON.parse(textDecoder.decode(plaintext));
@@ -184,7 +194,7 @@ async function performHandshake(origin) {
     const salt = new Uint8Array(await subtle.digest('SHA-256', transcript));
     const c2s = await subtle.deriveKey({ name: 'HKDF', hash: 'SHA-256', salt, info: textEncoder.encode(`${E2EE_PROTOCOL}:c2s`) }, hkdfKey, { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
     const s2c = await subtle.deriveKey({ name: 'HKDF', hash: 'SHA-256', salt, info: textEncoder.encode(`${E2EE_PROTOCOL}:s2c`) }, hkdfKey, { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
-    const session = { origin, sessionId: data.sessionId, c2s, s2c, clientSeq: 0, lastServerSeq: 0, fingerprint };
+    const session = { origin, sessionId: data.sessionId, c2s, s2c, clientSeq: 0, serverMaxSeq: 0, serverSeen: new Set(), fingerprint };
     e2eeSession = session;
     e2eeState.state = 'active';
     e2eeState.activeTransport = 'relay-e2ee';
@@ -233,22 +243,25 @@ async function ensureE2EESession(origin, forceRenew = false) {
         handshaking = undefined;
     }
 }
+function shouldUseE2EE() {
+    return connectorSupportsE2EE || Boolean(remember(`vibe-e2ee-pin:${connector}`)) || Boolean(expectedFingerprint);
+}
 async function encodeRequestBody(body) {
     if (body == null)
-        return '';
+        return {};
     if (typeof body === 'string')
-        return toBase64(textEncoder.encode(body));
-    if (body instanceof Uint8Array)
-        return toBase64(body);
-    if (body instanceof ArrayBuffer)
-        return toBase64(new Uint8Array(body));
-    if (ArrayBuffer.isView(body))
-        return toBase64(new Uint8Array(body.buffer, body.byteOffset, body.byteLength));
-    if (typeof Blob !== 'undefined' && body instanceof Blob)
-        return toBase64(new Uint8Array(await body.arrayBuffer()));
+        return { bodyText: body };
     if (body instanceof URLSearchParams)
-        return toBase64(textEncoder.encode(body.toString()));
-    return toBase64(textEncoder.encode(String(body)));
+        return { bodyText: body.toString() };
+    if (body instanceof Uint8Array)
+        return { bodyBase64: toBase64(body) };
+    if (body instanceof ArrayBuffer)
+        return { bodyBase64: toBase64(new Uint8Array(body)) };
+    if (ArrayBuffer.isView(body))
+        return { bodyBase64: toBase64(new Uint8Array(body.buffer, body.byteOffset, body.byteLength)) };
+    if (typeof Blob !== 'undefined' && body instanceof Blob)
+        return { bodyBase64: toBase64(new Uint8Array(await body.arrayBuffer())) };
+    return { bodyText: String(body) };
 }
 function serializeHeaders(headers) {
     const result = {};
@@ -375,7 +388,7 @@ export async function initializeRelayTransport() {
     }
     catch { /* Legacy Relay and direct/local servers retain their old behavior. */ }
 }
-async function sendEncryptedRpc(origin, input, method, headers, bodyBase64, signal, forceRenew = false) {
+async function sendEncryptedRpc(origin, input, method, headers, encodedBody, signal, forceRenew = false) {
     const session = await ensureE2EESession(origin, forceRenew);
     if (!session)
         throw new Error('E2EE session unavailable');
@@ -383,7 +396,7 @@ async function sendEncryptedRpc(origin, input, method, headers, bodyBase64, sign
         method,
         path: input,
         headers: serializeHeaders(headers),
-        bodyBase64,
+        ...encodedBody,
     });
     const outerHeaders = new Headers({
         'Content-Type': 'application/json',
@@ -404,7 +417,7 @@ async function sendEncryptedRpc(origin, input, method, headers, bodyBase64, sign
     if (outer.status === 410 && !forceRenew) {
         const errPayload = await outer.clone().json().catch(() => null);
         if (errPayload?.code === 'E2EE_SESSION_EXPIRED') {
-            return sendEncryptedRpc(origin, input, method, headers, bodyBase64, signal, true);
+            return sendEncryptedRpc(origin, input, method, headers, encodedBody, signal, true);
         }
     }
     const contentType = outer.headers.get('content-type') || '';
@@ -447,10 +460,10 @@ export async function apiFetch(input, init = {}) {
     const requestSignal = () => init.signal ? AbortSignal.any([init.signal, AbortSignal.timeout(timeout)]) : AbortSignal.timeout(timeout);
     const options = { ...init, headers: requestHeaders, signal: requestSignal() };
     const pathname = input.split('?')[0];
-    const shouldEncrypt = !E2EE_BYPASS_PATHS.has(pathname) && (connectorSupportsE2EE || Boolean(remember(`vibe-e2ee-pin:${connector}`)) || Boolean(expectedFingerprint));
-    const bodyBase64 = shouldEncrypt ? await encodeRequestBody(init.body) : '';
+    const shouldEncrypt = !E2EE_BYPASS_PATHS.has(pathname) && shouldUseE2EE();
+    const encodedBody = shouldEncrypt ? await encodeRequestBody(init.body) : {};
     const execute = (origin) => shouldEncrypt
-        ? sendEncryptedRpc(origin, input, method, requestHeaders, bodyBase64, requestSignal())
+        ? sendEncryptedRpc(origin, input, method, requestHeaders, encodedBody, requestSignal())
         : raw(origin, input, { ...options, signal: requestSignal() });
     let response;
     let failure;
@@ -503,7 +516,7 @@ export class RelayEventSource {
         this.stream?.close();
         this.abortController?.abort();
         clearTimeout(this.retry);
-        if (active && connectorSupportsE2EE) {
+        if (active && shouldUseE2EE()) {
             void this.openEncrypted();
             return;
         }

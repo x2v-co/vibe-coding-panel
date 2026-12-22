@@ -80,7 +80,6 @@ async function printPairingUrl(mobileUrl) {
             pid: process.pid,
             apiPort,
             mobileUrl,
-            pairingUrl: payload.pairingUrl,
             e2eeFingerprint: payload.e2eeFingerprint || '',
             mode: process.env.PANEL_DESKTOP_CONTROLLER === '1' ? 'controller' : 'panel',
             startedAt: new Date().toISOString(),

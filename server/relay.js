@@ -63,7 +63,7 @@ export function createRelayServer(options = {}) {
   const distDir = options.distDir || path.join(appRoot, 'dist');
   const connectors = new Map();
   const pending = new Map();
-  const maxBodyBytes = positiveInteger(options.maxBodyBytes ?? process.env.PANEL_RELAY_MAX_BODY_BYTES, 10 * 1024 * 1024);
+  const maxBodyBytes = positiveInteger(options.maxBodyBytes ?? process.env.PANEL_RELAY_MAX_BODY_BYTES, 14 * 1024 * 1024);
   const maxUploads = positiveInteger(options.maxUploads ?? process.env.PANEL_RELAY_MAX_UPLOADS, 8);
   let uploading = 0;
   const rateLimit = positiveInteger(options.rateLimit ?? process.env.PANEL_RELAY_RATE_LIMIT, 120);
@@ -104,7 +104,7 @@ export function createRelayServer(options = {}) {
   });
   const app = express();
   const server = http.createServer(app);
-  const sockets = new WebSocketServer({ noServer: true, maxPayload: 14 * 1024 * 1024 });
+  const sockets = new WebSocketServer({ noServer: true, maxPayload: 20 * 1024 * 1024 });
 
   server.requestTimeout = 30000;
   server.headersTimeout = 15000;

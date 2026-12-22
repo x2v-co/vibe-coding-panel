@@ -74,7 +74,7 @@ process.once('exit', () => { nativeSessions.close(); codexRuntime.close(); });
 
 await pairingStore.init();
 
-app.use(express.json({ limit: '14mb', type: ['application/json', 'application/vnd.vibe-e2ee+json'] }));
+app.use(express.json({ limit: '16mb', type: ['application/json', 'application/vnd.vibe-e2ee+json'] }));
 
 function requestUsesHttps(req) {
   if (req.secure) return true;

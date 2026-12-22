@@ -86,12 +86,15 @@ test('E2EE identity persists to disk and rejects replayed frames', async () => {
       identityPub: hs.identityPub,
     });
     const keys = await deriveSessionKeys(clientEph.privateKey, hs.serverPub, transcript);
-    const frame = await encryptFrame(keys.c2s, { sid: hs.sessionId, dir: 'c2s', seq: 1, payload: { path: '/api/jobs' } });
-    const ok = await manager.decryptClientFrame(frame);
-    assert.deepEqual(ok.payload, { path: '/api/jobs' });
+    const frame1 = await encryptFrame(keys.c2s, { sid: hs.sessionId, dir: 'c2s', seq: 1, payload: { path: '/api/jobs' } });
+    const frame2 = await encryptFrame(keys.c2s, { sid: hs.sessionId, dir: 'c2s', seq: 2, payload: { path: '/api/health' } });
+    // Out-of-order concurrent arrival (seq 2 before seq 1) must succeed within the sliding window.
+    assert.deepEqual((await manager.decryptClientFrame(frame2)).payload, { path: '/api/health' });
+    assert.deepEqual((await manager.decryptClientFrame(frame1)).payload, { path: '/api/jobs' });
 
-    // Replaying seq=1 must fail with E2EE_REPLAY.
-    await assert.rejects(manager.decryptClientFrame(frame), (err) => err.code === 'E2EE_REPLAY' && err.status === 409);
+    // Replaying either seq=1 or seq=2 must still fail with E2EE_REPLAY.
+    await assert.rejects(manager.decryptClientFrame(frame1), (err) => err.code === 'E2EE_REPLAY' && err.status === 409);
+    await assert.rejects(manager.decryptClientFrame(frame2), (err) => err.code === 'E2EE_REPLAY' && err.status === 409);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
@@ -206,23 +209,39 @@ test('End-to-end encrypted RPC and SSE through real Relay hides plaintext from R
     assert.equal(observedRelayPaths.includes('/api/e2ee/rpc'), true);
     assert.equal(observedRelayBodies.some((body) => body.includes(secretPrompt)), false);
 
-    // Encrypted SSE stream
-    const received = await new Promise((resolve, reject) => {
-      const es = new transport.RelayEventSource('/api/jobs/j1/events');
-      const timer = setTimeout(() => { es.close(); reject(new Error('SSE timeout')); }, 5000);
-      es.onmessage = (event) => {
-        clearTimeout(timer);
-        es.close();
-        resolve(JSON.parse(event.data));
-      };
-    });
-    assert.deepEqual(received, { type: 'delta', text: secretEvent });
+    // Concurrent RPCs interleaved with an active encrypted SSE stream must never trip replay errors.
+    const concurrentResults = await Promise.all([
+      ...Array.from({ length: 5 }, (_, idx) => transport.apiFetch('/api/secret-echo', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ prompt: `concurrent-${idx}-${'x'.repeat(2048)}` }),
+      }).then((r) => r.json())),
+      new Promise((resolve, reject) => {
+        const es = new transport.RelayEventSource('/api/jobs/j1/events');
+        const timer = setTimeout(() => { es.close(); reject(new Error('SSE timeout')); }, 5000);
+        es.onmessage = (event) => {
+          clearTimeout(timer);
+          es.close();
+          resolve(JSON.parse(event.data));
+        };
+      }),
+    ]);
+    assert.equal(concurrentResults.length, 6);
+    assert.equal(concurrentResults[0].echoed.startsWith('concurrent-0-'), true);
+    assert.deepEqual(concurrentResults[5], { type: 'delta', text: secretEvent });
     assert.equal(observedRelayPaths.includes('/api/jobs/j1/events'), false);
     assert.equal(observedRelayPaths.includes('/api/e2ee/stream'), true);
 
     const stateAfterTraffic = globalThis.__VIBE_E2EE_STATE__;
-    assert.ok(stateAfterTraffic.framesEncrypted >= 2);
-    assert.ok(stateAfterTraffic.framesDecrypted >= 2);
+    assert.ok(stateAfterTraffic.framesEncrypted >= 7);
+    assert.ok(stateAfterTraffic.framesDecrypted >= 7);
+
+    // RelayEventSource must never downgrade to plaintext EventSource once pinned.
+    let plaintextEventSourceConstructed = false;
+    globalThis.window.EventSource = class {
+      constructor() { plaintextEventSourceConstructed = true; }
+      close() {}
+    };
 
     // TOFU pinning: rotating server identity key must be rejected by a fresh transport load.
     const rotatedIdentity = await generateIdentityKeyPair();
@@ -234,6 +253,12 @@ test('End-to-end encrypted RPC and SSE through real Relay hides plaintext from R
       transport2.apiFetch('/api/secret-echo', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' }),
       /公钥发生变化/,
     );
+    const sseError = await new Promise((resolve) => {
+      const es = new transport2.RelayEventSource('/api/jobs/j1/events');
+      es.onerror = () => { es.close(); resolve(true); };
+    });
+    assert.equal(sseError, true);
+    assert.equal(plaintextEventSourceConstructed, false);
   } finally {
     connector.stop();
     relay.server.closeAllConnections?.();

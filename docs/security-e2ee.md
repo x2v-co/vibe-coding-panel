@@ -6,7 +6,7 @@ When connecting a phone or browser to your computer through the shared Vibe Pane
 
 - **Key exchange**: Ephemeral `ECDH P-256` per session + `HKDF-SHA256` deriving separate `c2s` (client-to-server) and `s2c` (server-to-client) 256-bit keys.
 - **Device authentication**: Persistent `ECDSA P-256` (`SHA-256`) identity key stored locally on your computer (`~/.vibe-panel/e2ee-identity.json`, mode `0600`). Every handshake signs the full transcript (`protocol`, `connectorId`, `sessionId`, `clientPub`, `serverPub`, `identityPub`).
-- **Frame encryption**: `AES-256-GCM` with random 96-bit IVs and AAD binding (`vibe-e2ee-v1:<sid>:<dir>:<seq>`). Strictly monotonic sequence numbers reject replayed or reordered frames (`409 E2EE_REPLAY`).
+- **Frame encryption**: `AES-256-GCM` with random 96-bit IVs and AAD binding (`vibe-e2ee-v1:<sid>:<dir>:<seq>`). A 256-frame sliding anti-replay window tolerates concurrent HTTP/SSE arrival ordering while rejecting replayed or expired frames (`409 E2EE_REPLAY`).
 - **TOFU & QR pinning**: Scanning the terminal QR code includes `&fp=XXXX-XXXX` (the 8-character device fingerprint). The browser also pins the full SHA-256 digest of the device public key in `localStorage` (`vibe-e2ee-pin:<connectorId>`). If a pinned key changes or a downgrade to plaintext is attempted, the browser blocks requests instead of silently falling back.
 - **Zero external crypto dependencies**: Implemented purely with standard WebCrypto (`server/e2ee-protocol.js` and `src/relay-transport.ts`).
 

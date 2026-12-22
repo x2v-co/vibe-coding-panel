@@ -17,7 +17,7 @@ export class RelayConnector {
     url.searchParams.set('id', this.connectorId);
     const socket = this.socket = new WebSocket(url, {
       headers: { Authorization: `Bearer ${this.credential}` },
-      maxPayload: 14 * 1024 * 1024, handshakeTimeout: 15000,
+      maxPayload: 20 * 1024 * 1024, handshakeTimeout: 15000,
     });
     const send = message => { if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify(message)); };
     socket.on('open', () => { this.delay = 1000; this.log(`${this.origin}: connected`); this.onReady(); });
