@@ -41,9 +41,12 @@ test('daemon templates render valid macOS launchd, Linux systemd and Windows VBS
     nodePath: 'C:\\Program Files\\nodejs\\node.exe',
     projectRoot: 'C:\\Users\\demo\\vibe-panel',
     controller: true,
+    logFile: 'C:\\Users\\demo\\.vibe-panel\\logs\\connector.log',
   });
   assert.ok(vbs.includes('WScript.Shell'));
   assert.ok(vbs.includes('--controller'));
+  assert.ok(vbs.includes('connector.log'));
+  assert.ok(vbs.includes('2>&1'));
   assert.ok(vbs.includes(', 0, False'));
 });
 

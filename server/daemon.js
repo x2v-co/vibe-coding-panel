@@ -118,13 +118,14 @@ export function renderSystemdUnit({ nodePath, projectRoot, controller = false, l
   ].join('\n');
 }
 
-export function renderWindowsLauncher({ nodePath, projectRoot, controller = false }) {
+export function renderWindowsLauncher({ nodePath, projectRoot, controller = false, logFile = '' }) {
   const script = path.join(projectRoot, 'scripts', 'launch.mjs');
-  const cmd = `"""${nodePath}"" ""${script}""${controller ? ' --controller' : ''}"`;
+  const inner = `"${nodePath}" "${script}"${controller ? ' --controller' : ''}${logFile ? ` >> "${logFile}" 2>&1` : ''}`;
+  const escaped = inner.replace(/"/g, '""');
   return [
     'Set shell = CreateObject("WScript.Shell")',
     `shell.CurrentDirectory = "${projectRoot.replace(/"/g, '""')}"`,
-    `shell.Run ${cmd}, 0, False`,
+    `shell.Run "cmd.exe /c ""${escaped}""", 0, False`,
     '',
   ].join('\r\n');
 }
@@ -175,7 +176,7 @@ export async function installDaemon({
   }
 
   if (platform === 'win32') {
-    const content = renderWindowsLauncher({ nodePath, projectRoot, controller });
+    const content = renderWindowsLauncher({ nodePath, projectRoot, controller, logFile: paths.logFile });
     await writeFile(paths.serviceFile, content, 'utf8');
     const create = exec('schtasks', [
       '/Create', '/SC', 'ONLOGON', '/RL', 'LIMITED', '/F',
