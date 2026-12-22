@@ -1,15 +1,53 @@
 // Keep the page (and its PWA storage) on one origin while moving only API
 // traffic. Authentication uses host-only HttpOnly cookies on each Relay.
+// When the Connector advertises E2EE (vibe-e2ee-v1), all API payloads and SSE
+// streams are end-to-end encrypted with ECDH P-256 + ECDSA P-256 + AES-256-GCM.
 const nativeFetch = window.fetch.bind(window);
 const nativeEventSource = window.EventSource;
 const routeEvents = new EventTarget();
+const E2EE_PROTOCOL = 'vibe-e2ee-v1';
+const E2EE_VERSION = 1;
+const E2EE_REPLAY_WINDOW = 256;
+const E2EE_BYPASS_PATHS = new Set(['/api/health', '/api/e2ee/handshake', '/api/relay-tickets', '/api/relay-authorize']);
+const FINGERPRINT_ALPHABET = '23456789ABCDEFGHJKLMNPQRSTUVWXYZ';
+const textEncoder = new TextEncoder();
+const textDecoder = new TextDecoder();
 let origins = [];
 let active = '';
 let connector = '';
 let instanceId = '';
+let expectedFingerprint = '';
+let connectorSupportsE2EE = false;
 let selecting;
+let handshaking;
+let e2eeSession = null;
 let provisioning = false;
 let lastProvision = 0;
+const e2eeState = {
+    protocol: E2EE_PROTOCOL,
+    state: 'idle',
+    activeTransport: 'direct',
+    connectorId: '',
+    sessionId: '',
+    fingerprint: null,
+    pinned: false,
+    keyExchange: 'ECDH-P256',
+    signature: 'ECDSA-P256',
+    cipher: 'AES-256-GCM',
+    framesEncrypted: 0,
+    framesDecrypted: 0,
+    error: '',
+};
+function publishE2EEState() {
+    try {
+        globalThis.__VIBE_E2EE_STATE__ = Object.freeze({
+            ...e2eeState,
+            fingerprint: e2eeState.fingerprint ? Object.freeze({ ...e2eeState.fingerprint }) : null,
+        });
+    }
+    catch { /* Non-browser test hosts may freeze globalThis. */ }
+}
+publishE2EEState();
 function remember(key, value) {
     try {
         if (value !== undefined)
@@ -20,6 +58,93 @@ function remember(key, value) {
         return '';
     }
 }
+function normalizeFingerprint(value) {
+    const clean = String(value || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+    return clean.length === 8 ? `${clean.slice(0, 4)}-${clean.slice(4)}` : '';
+}
+function toBase64Url(bytes) {
+    let binary = '';
+    for (let i = 0; i < bytes.length; i += 1)
+        binary += String.fromCharCode(bytes[i]);
+    return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
+}
+function fromBase64Url(value) {
+    const text = String(value || '');
+    const padded = text.replace(/-/g, '+').replace(/_/g, '/') + '='.repeat((4 - (text.length % 4)) % 4);
+    const binary = atob(padded);
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i += 1)
+        bytes[i] = binary.charCodeAt(i);
+    return bytes;
+}
+function toBase64(bytes) {
+    let binary = '';
+    const chunk = 0x8000;
+    for (let i = 0; i < bytes.length; i += chunk) {
+        binary += String.fromCharCode(...bytes.subarray(i, i + chunk));
+    }
+    return btoa(binary);
+}
+function fromBase64(value) {
+    if (!value)
+        return new Uint8Array(0);
+    const binary = atob(value);
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i += 1)
+        bytes[i] = binary.charCodeAt(i);
+    return bytes;
+}
+async function computeFingerprint(spki) {
+    const digest = new Uint8Array(await globalThis.crypto.subtle.digest('SHA-256', spki));
+    const sha256 = Array.from(digest, b => b.toString(16).padStart(2, '0')).join('');
+    let bits = 0;
+    let bitCount = 0;
+    let chars = '';
+    for (let i = 0; i < 5; i += 1) {
+        bits = (bits << 8) | digest[i];
+        bitCount += 8;
+        while (bitCount >= 5) {
+            bitCount -= 5;
+            chars += FINGERPRINT_ALPHABET[(bits >> bitCount) & 31];
+        }
+    }
+    return { shortCode: `${chars.slice(0, 4)}-${chars.slice(4)}`, sha256 };
+}
+function frameAad(sid, dir, seq) {
+    return textEncoder.encode(`${E2EE_PROTOCOL}:${sid}:${dir}:${seq}`);
+}
+async function encryptFrame(session, payload) {
+    session.clientSeq += 1;
+    const seq = session.clientSeq;
+    const iv = globalThis.crypto.getRandomValues(new Uint8Array(12));
+    const ct = await globalThis.crypto.subtle.encrypt({ name: 'AES-GCM', iv, additionalData: frameAad(session.sessionId, 'c2s', seq) }, session.c2s, textEncoder.encode(JSON.stringify(payload)));
+    e2eeState.framesEncrypted += 1;
+    publishE2EEState();
+    return { v: E2EE_VERSION, sid: session.sessionId, dir: 'c2s', seq, iv: toBase64Url(iv), ct: toBase64Url(new Uint8Array(ct)) };
+}
+async function decryptFrame(session, frame) {
+    if (!frame || frame.v !== E2EE_VERSION || frame.sid !== session.sessionId || frame.dir !== 's2c') {
+        throw new Error('加密响应帧无效，连接已中止');
+    }
+    const seq = Number(frame.seq);
+    const minAccepted = session.serverMaxSeq - E2EE_REPLAY_WINDOW + 1;
+    if (!Number.isInteger(seq) || seq < 1 || seq < minAccepted || session.serverSeen.has(seq)) {
+        throw new Error('检测到重放或过期加密帧，连接已中止');
+    }
+    const plaintext = await globalThis.crypto.subtle.decrypt({ name: 'AES-GCM', iv: fromBase64Url(String(frame.iv || '')), additionalData: frameAad(session.sessionId, 's2c', seq) }, session.s2c, fromBase64Url(String(frame.ct || '')));
+    session.serverSeen.add(seq);
+    if (seq > session.serverMaxSeq) {
+        session.serverMaxSeq = seq;
+        const floor = session.serverMaxSeq - E2EE_REPLAY_WINDOW + 1;
+        for (const seenSeq of session.serverSeen) {
+            if (seenSeq < floor)
+                session.serverSeen.delete(seenSeq);
+        }
+    }
+    e2eeState.framesDecrypted += 1;
+    publishE2EEState();
+    return JSON.parse(textDecoder.decode(plaintext));
+}
 function headersFor(init) {
     const headers = new Headers(init?.headers);
     headers.set('X-Vibe-Connector-Id', connector);
@@ -27,6 +152,125 @@ function headersFor(init) {
 }
 function raw(origin, path, init = {}) {
     return nativeFetch(`${origin}${path}`, { ...init, credentials: 'include', cache: 'no-store', headers: headersFor(init), signal: init.signal || AbortSignal.timeout(15000) });
+}
+async function performHandshake(origin) {
+    const subtle = globalThis.crypto?.subtle;
+    if (!subtle)
+        throw new Error('当前浏览器不支持 WebCrypto 端到端加密');
+    const ephemeral = await subtle.generateKey({ name: 'ECDH', namedCurve: 'P-256' }, true, ['deriveBits']);
+    const clientPub = toBase64Url(new Uint8Array(await subtle.exportKey('raw', ephemeral.publicKey)));
+    const response = await raw(origin, '/api/e2ee/handshake', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ version: E2EE_VERSION, connectorId: connector, clientPub }),
+        signal: AbortSignal.timeout(8000),
+    });
+    if (!response.ok)
+        throw new Error(`端到端加密握手失败（HTTP ${response.status}）`);
+    const data = await response.json();
+    if (data.version !== E2EE_VERSION || !data.sessionId || !data.serverPub || !data.identityPub || !data.signature) {
+        throw new Error('端到端加密握手响应格式无效');
+    }
+    const transcript = textEncoder.encode([E2EE_PROTOCOL, connector, data.sessionId, clientPub, data.serverPub, data.identityPub].join('\n'));
+    const spki = fromBase64Url(data.identityPub);
+    const identityKey = await subtle.importKey('spki', spki, { name: 'ECDSA', namedCurve: 'P-256' }, true, ['verify']);
+    const verified = await subtle.verify({ name: 'ECDSA', hash: 'SHA-256' }, identityKey, fromBase64Url(data.signature), transcript);
+    if (!verified)
+        throw new Error('电脑身份签名校验失败，已阻断连接以防止中间人攻击');
+    const fingerprint = await computeFingerprint(spki);
+    if (expectedFingerprint && fingerprint.shortCode !== expectedFingerprint) {
+        throw new Error(`设备安全指纹不匹配（预期 ${expectedFingerprint}，实得 ${fingerprint.shortCode}），已阻断连接`);
+    }
+    const pinKey = `vibe-e2ee-pin:${connector}`;
+    const pinnedSha256 = remember(pinKey);
+    if (pinnedSha256 && pinnedSha256 !== fingerprint.sha256) {
+        throw new Error('该电脑的端到端加密公钥发生变化，已阻断连接；若已重装 Connector 请清除浏览器站点数据后重新扫码');
+    }
+    if (!pinnedSha256)
+        remember(pinKey, fingerprint.sha256);
+    const peerKey = await subtle.importKey('raw', fromBase64Url(data.serverPub), { name: 'ECDH', namedCurve: 'P-256' }, false, []);
+    const sharedBits = await subtle.deriveBits({ name: 'ECDH', public: peerKey }, ephemeral.privateKey, 256);
+    const hkdfKey = await subtle.importKey('raw', sharedBits, 'HKDF', false, ['deriveKey']);
+    const salt = new Uint8Array(await subtle.digest('SHA-256', transcript));
+    const c2s = await subtle.deriveKey({ name: 'HKDF', hash: 'SHA-256', salt, info: textEncoder.encode(`${E2EE_PROTOCOL}:c2s`) }, hkdfKey, { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
+    const s2c = await subtle.deriveKey({ name: 'HKDF', hash: 'SHA-256', salt, info: textEncoder.encode(`${E2EE_PROTOCOL}:s2c`) }, hkdfKey, { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
+    const session = { origin, sessionId: data.sessionId, c2s, s2c, clientSeq: 0, serverMaxSeq: 0, serverSeen: new Set(), fingerprint };
+    e2eeSession = session;
+    e2eeState.state = 'active';
+    e2eeState.activeTransport = 'relay-e2ee';
+    e2eeState.connectorId = connector;
+    e2eeState.sessionId = session.sessionId;
+    e2eeState.fingerprint = fingerprint;
+    e2eeState.pinned = true;
+    e2eeState.error = '';
+    publishE2EEState();
+    return session;
+}
+async function ensureE2EESession(origin, forceRenew = false) {
+    if (!connector)
+        return null;
+    const pinnedSha256 = remember(`vibe-e2ee-pin:${connector}`);
+    if (!connectorSupportsE2EE) {
+        if (pinnedSha256 || expectedFingerprint) {
+            e2eeState.state = 'error';
+            e2eeState.error = '该电脑此前已启用端到端加密，拒绝降级为明文中继';
+            publishE2EEState();
+            throw new Error(e2eeState.error);
+        }
+        e2eeState.state = 'legacy';
+        e2eeState.activeTransport = 'relay-legacy';
+        e2eeState.connectorId = connector;
+        publishE2EEState();
+        return null;
+    }
+    if (!forceRenew && e2eeSession && e2eeSession.origin === origin)
+        return e2eeSession;
+    if (forceRenew)
+        e2eeSession = null;
+    if (handshaking)
+        return handshaking;
+    handshaking = performHandshake(origin).catch((error) => {
+        e2eeSession = null;
+        e2eeState.state = 'error';
+        e2eeState.error = error instanceof Error ? error.message : String(error);
+        publishE2EEState();
+        throw error;
+    });
+    try {
+        return await handshaking;
+    }
+    finally {
+        handshaking = undefined;
+    }
+}
+function shouldUseE2EE() {
+    return connectorSupportsE2EE || Boolean(remember(`vibe-e2ee-pin:${connector}`)) || Boolean(expectedFingerprint);
+}
+async function encodeRequestBody(body) {
+    if (body == null)
+        return {};
+    if (typeof body === 'string')
+        return { bodyText: body };
+    if (body instanceof URLSearchParams)
+        return { bodyText: body.toString() };
+    if (body instanceof Uint8Array)
+        return { bodyBase64: toBase64(body) };
+    if (body instanceof ArrayBuffer)
+        return { bodyBase64: toBase64(new Uint8Array(body)) };
+    if (ArrayBuffer.isView(body))
+        return { bodyBase64: toBase64(new Uint8Array(body.buffer, body.byteOffset, body.byteLength)) };
+    if (typeof Blob !== 'undefined' && body instanceof Blob)
+        return { bodyBase64: toBase64(new Uint8Array(await body.arrayBuffer())) };
+    return { bodyText: String(body) };
+}
+function serializeHeaders(headers) {
+    const result = {};
+    headers.forEach((value, key) => {
+        if (key.toLowerCase() === 'x-vibe-connector-id')
+            return;
+        result[key] = value;
+    });
+    return result;
 }
 async function choose(exclude = '') {
     if (selecting)
@@ -41,7 +285,13 @@ async function choose(exclude = '') {
                 const health = await response.json();
                 if (!health.ok)
                     return null;
-                return { origin, elapsed: performance.now() - started, paired: health.paired === true, instanceId: String(health.instanceId || '') };
+                return {
+                    origin,
+                    elapsed: performance.now() - started,
+                    paired: health.paired === true,
+                    instanceId: String(health.instanceId || ''),
+                    e2eeEnabled: health.e2ee?.enabled === true,
+                };
             }
             catch {
                 return null;
@@ -57,6 +307,9 @@ async function choose(exclude = '') {
         const changed = active !== chosen.origin;
         active = chosen.origin;
         instanceId = chosen.instanceId;
+        connectorSupportsE2EE = chosen.e2eeEnabled;
+        if (changed)
+            e2eeSession = null;
         remember(`vibe-relay-node:${connector}`, active);
         if (changed)
             routeEvents.dispatchEvent(new Event('change'));
@@ -94,13 +347,15 @@ export async function initializeRelayTransport() {
         const config = await response.json();
         if (!config.enabled)
             return;
-        const query = new URL(location.href).searchParams.get('relay') || '';
+        const params = new URL(location.href).searchParams;
+        const query = params.get('relay') || '';
         connector = query || remember('vibe-relay-connector');
         if (!/^[A-Za-z0-9_-]{43}$/.test(connector)) {
             connector = '';
             return;
         }
         remember('vibe-relay-connector', connector);
+        expectedFingerprint = normalizeFingerprint(params.get('fp') || '');
         origins = config.origins.filter((origin) => {
             try {
                 const url = new URL(origin);
@@ -117,9 +372,73 @@ export async function initializeRelayTransport() {
         active = remember(`vibe-relay-node:${connector}`);
         if (!origins.includes(active))
             active = origins[0];
-        await choose();
+        const ok = await choose();
+        if (ok && connectorSupportsE2EE) {
+            try {
+                await ensureE2EESession(active);
+            }
+            catch { /* Surfaced on first API call with clear guidance. */ }
+        }
+        else if (ok) {
+            e2eeState.state = 'legacy';
+            e2eeState.activeTransport = 'relay-legacy';
+            e2eeState.connectorId = connector;
+            publishE2EEState();
+        }
     }
     catch { /* Legacy Relay and direct/local servers retain their old behavior. */ }
+}
+async function sendEncryptedRpc(origin, input, method, headers, encodedBody, signal, forceRenew = false) {
+    const session = await ensureE2EESession(origin, forceRenew);
+    if (!session)
+        throw new Error('E2EE session unavailable');
+    const frame = await encryptFrame(session, {
+        method,
+        path: input,
+        headers: serializeHeaders(headers),
+        ...encodedBody,
+    });
+    const outerHeaders = new Headers({
+        'Content-Type': 'application/json',
+        'X-Vibe-E2EE-Session': session.sessionId,
+    });
+    const reqId = headers.get('X-Vibe-Request-Id');
+    const instId = headers.get('X-Vibe-Instance-Id');
+    if (reqId)
+        outerHeaders.set('X-Vibe-Request-Id', reqId);
+    if (instId)
+        outerHeaders.set('X-Vibe-Instance-Id', instId);
+    const outer = await raw(origin, '/api/e2ee/rpc', {
+        method: 'POST',
+        headers: outerHeaders,
+        body: JSON.stringify(frame),
+        signal,
+    });
+    if (outer.status === 410 && !forceRenew) {
+        const errPayload = await outer.clone().json().catch(() => null);
+        if (errPayload?.code === 'E2EE_SESSION_EXPIRED') {
+            return sendEncryptedRpc(origin, input, method, headers, encodedBody, signal, true);
+        }
+    }
+    const contentType = outer.headers.get('content-type') || '';
+    if (!outer.ok || !contentType.includes('application/vnd.vibe-e2ee+json')) {
+        return outer;
+    }
+    const encryptedResponse = await outer.json();
+    const decrypted = await decryptFrame(session, encryptedResponse);
+    const responseHeaders = new Headers();
+    for (const [k, v] of Object.entries(decrypted.headers || {})) {
+        if (Array.isArray(v)) {
+            for (const item of v)
+                responseHeaders.append(k, String(item));
+        }
+        else if (v !== undefined) {
+            responseHeaders.set(k, String(v));
+        }
+    }
+    const status = Number(decrypted.status || 200);
+    const bodyBytes = [204, 205, 304].includes(status) ? null : fromBase64(String(decrypted.bodyBase64 || ''));
+    return new Response(bodyBytes, { status, headers: responseHeaders });
 }
 export async function apiFetch(input, init = {}) {
     if (!active || !input.startsWith('/api/'))
@@ -140,11 +459,17 @@ export async function apiFetch(input, init = {}) {
     const timeout = mutation ? 180000 : input === '/api/desktop-controller/status' ? 3000 : input === '/api/jobs' || input === '/api/health' ? 6000 : 15000;
     const requestSignal = () => init.signal ? AbortSignal.any([init.signal, AbortSignal.timeout(timeout)]) : AbortSignal.timeout(timeout);
     const options = { ...init, headers: requestHeaders, signal: requestSignal() };
+    const pathname = input.split('?')[0];
+    const shouldEncrypt = !E2EE_BYPASS_PATHS.has(pathname) && shouldUseE2EE();
+    const encodedBody = shouldEncrypt ? await encodeRequestBody(init.body) : {};
+    const execute = (origin) => shouldEncrypt
+        ? sendEncryptedRpc(origin, input, method, requestHeaders, encodedBody, requestSignal())
+        : raw(origin, input, { ...options, signal: requestSignal() });
     let response;
     let failure;
     const previous = active;
     try {
-        response = await raw(previous, input, options);
+        response = await execute(previous);
     }
     catch (error) {
         failure = error;
@@ -155,7 +480,7 @@ export async function apiFetch(input, init = {}) {
         if (switched && safeReplay) {
             // Reuse the same id. The computer deduplicates even when both regional
             // requests reach it; its boot id prevents replay after a restart.
-            response = await raw(active, input, { ...options, signal: requestSignal() });
+            response = await execute(active);
         }
     }
     if (!response)
@@ -163,6 +488,7 @@ export async function apiFetch(input, init = {}) {
     if (response.ok && input === '/api/health') {
         const health = await response.clone().json();
         instanceId = String(health.instanceId || '');
+        connectorSupportsE2EE = health.e2ee?.enabled === true;
         if (health.paired)
             void provision();
     }
@@ -178,6 +504,7 @@ export class RelayEventSource {
     onmessage = null;
     onerror = null;
     stream;
+    abortController;
     closed = false;
     path;
     retry;
@@ -187,7 +514,12 @@ export class RelayEventSource {
         if (this.closed)
             return;
         this.stream?.close();
+        this.abortController?.abort();
         clearTimeout(this.retry);
+        if (active && shouldUseE2EE()) {
+            void this.openEncrypted();
+            return;
+        }
         const url = new URL(this.path, active || location.origin);
         if (active)
             url.searchParams.set('connector', connector);
@@ -207,5 +539,76 @@ export class RelayEventSource {
             }, 2000);
         };
     }
-    close() { this.closed = true; clearTimeout(this.retry); this.stream?.close(); routeEvents.removeEventListener('change', this.reconnect); }
+    async openEncrypted() {
+        const controller = this.abortController = new AbortController();
+        try {
+            const session = await ensureE2EESession(active);
+            if (!session || this.closed || controller.signal.aborted)
+                return;
+            const frame = await encryptFrame(session, { path: this.path });
+            const response = await raw(active, '/api/e2ee/stream', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json', 'X-Vibe-E2EE-Session': session.sessionId },
+                body: JSON.stringify(frame),
+                signal: controller.signal,
+            });
+            if (response.status === 410) {
+                e2eeSession = null;
+                throw new Error('E2EE session expired');
+            }
+            if (!response.ok || !response.body)
+                throw new Error(`Encrypted SSE failed (${response.status})`);
+            const reader = response.body.getReader();
+            let buffer = '';
+            while (!this.closed && !controller.signal.aborted) {
+                const { done, value } = await reader.read();
+                buffer += textDecoder.decode(value || new Uint8Array(), { stream: !done });
+                const blocks = buffer.split(/\r?\n\r?\n/);
+                buffer = blocks.pop() || '';
+                for (const block of blocks) {
+                    const data = block.split(/\r?\n/)
+                        .filter(line => line.startsWith('data:'))
+                        .map(line => line.slice(5).trimStart())
+                        .join('\n');
+                    if (!data)
+                        continue;
+                    const encrypted = JSON.parse(data);
+                    const decrypted = await decryptFrame(session, encrypted);
+                    if (typeof decrypted?.data === 'string') {
+                        this.onmessage?.(new MessageEvent('message', { data: decrypted.data }));
+                    }
+                }
+                if (done)
+                    break;
+            }
+            if (!this.closed && !controller.signal.aborted)
+                this.scheduleEncryptedRetry(controller);
+        }
+        catch {
+            if (this.closed || controller.signal.aborted)
+                return;
+            this.onerror?.(new Event('error'));
+            if (e2eeState.state !== 'error')
+                this.scheduleEncryptedRetry(controller);
+        }
+    }
+    scheduleEncryptedRetry(controller) {
+        if (this.retry)
+            return;
+        this.retry = setTimeout(async () => {
+            this.retry = undefined;
+            if (this.closed || this.abortController !== controller)
+                return;
+            await choose(active);
+            if (!this.closed && this.abortController === controller)
+                this.open();
+        }, 2000);
+    }
+    close() {
+        this.closed = true;
+        clearTimeout(this.retry);
+        this.stream?.close();
+        this.abortController?.abort();
+        routeEvents.removeEventListener('change', this.reconnect);
+    }
 }

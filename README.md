@@ -143,9 +143,11 @@ Micro's native Fast mode, approval/decline, session fork, and plan mode are not 
 | Whisper or ffmpeg missing | Complete the voice setup above and restart. A Python virtual environment does not need activation. |
 | Voice changes are not visible | Finish any running task, restart the computer Connector, and reload the phone page. |
 
-## Privacy
+## Privacy & End-to-End Encryption
 
-The Agent and Whisper run on your computer. With the default shared Relay, prompts, recordings, images, and results pass through that Relay in memory; the Relay implementation does not persist those payloads. This is **not end-to-end encryption**: trust the Relay operator, or [host your own](docs/relay-deployment.md). Your model provider still receives the data sent by your Agent.
+The Agent and Whisper run on your computer. When connecting through the shared Relay, Vibe Panel encrypts API payloads, audio uploads, screenshots, and live SSE streams end-to-end (`vibe-e2ee-v1`: ephemeral ECDH P-256 + ECDSA P-256 device signing + AES-256-GCM + TOFU key pinning) between your browser and your computer's Connector, so the Relay forwards ciphertext frames only. Verify the live session state in DevTools via `window.__VIBE_E2EE_STATE__` and read the honest trust boundaries in [docs/security-e2ee.md](docs/security-e2ee.md). You can also [host your own Relay](docs/relay-deployment.md). Your model provider still receives the data sent by your Agent.
+
+Prefer not to keep a terminal open? Register the Connector as a windowless system background service with `npm run daemon:install` (`daemon:status`, `daemon:logs`, `daemon:uninstall`).
 
 Preferences and demo history are stored in the browser. Panel tasks are shared through the computer Connector's memory. Native conversation files stay under their CLI's local storage; reading a session sends its visible messages through the chosen connection. Device authorization hashes stay on the computer; pairing cookies authorize the phone. Revoke unrecognized devices in local Settings. See [SECURITY.md](SECURITY.md).
 

@@ -125,9 +125,11 @@ Vibe Panel 中可选择 Codex、Claude App 或 Claude Code；Vibe Remote 沿用�
 | Whisper 或 ffmpeg 未检测到 | 完成上面的语音安装后重启，无需激活 Python 虚拟环境。 |
 | 更新后语音仍是旧行为 | 先结束正在运行的任务，再重启电脑 Connector，并刷新手机页面。 |
 
-## 隐私
+## 隐私与端到端加密
 
-Agent 和 Whisper 都在自己的电脑上运行。默认共享 Relay 会在内存中转发指令、录音、图片与结果，Relay 实现不持久保存这些内容。这**不是端到端加密**，请使用可信的 Relay，也可[自建服务](docs/relay-deployment.md)。Agent 仍会把其工作所需的数据发送给你配置的模型服务商。
+Agent 和 Whisper 都在自己的电脑上运行。通过共享 Relay 连接时，浏览器与电脑 Connector 之间默认启用应用层端到端加密（`vibe-e2ee-v1`：临时 ECDH P-256 + ECDSA P-256 设备签名 + AES-256-GCM 逐帧加密 + TOFU 公钥固定），指令、录音、图片、结果与实时 SSE 流经 Relay 时均为密文帧。可在浏览器 Console 输入 `window.__VIBE_E2EE_STATE__` 实时核对 8 位设备安全指纹，完整安全模型与诚实信任边界见 [docs/security-e2ee.md](docs/security-e2ee.md)；也可[自建 Relay](docs/relay-deployment.md)。Agent 仍会把其工作所需的数据发送给你配置的模型服务商。
+
+不想常开终端窗口？可运行 `npm run daemon:install` 注册为系统级无窗口后台保活服务（支持 macOS `launchd` / Linux `systemd --user` / Windows 计划任务；配合 `npm run daemon:status` / `daemon:logs` / `daemon:uninstall` 管理）。
 
 浏览器保存偏好和演示历史；Panel 任务通过电脑 Connector 内存共享。原生记录保存在 CLI 的本地目录，打开会话时可见消息会经过所选连接传输。电脑保存设备授权哈希，手机通过配对 Cookie 获得授权。可在电脑本地设置中撤销陌生设备。详见 [SECURITY.md](SECURITY.md)。
 
