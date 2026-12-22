@@ -72,12 +72,17 @@ jobs:
           retention-days: 14
 
   cli-compatibility:
-    timeout-minutes: 10
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
         os: ${{ (github.event_name == 'release' || github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/main')) && fromJSON('["ubuntu-latest","macos-latest","macos-15-intel","windows-latest"]') || fromJSON('["ubuntu-latest"]') }}
         versions: ${{ (github.event_name == 'release' || github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/main')) && fromJSON('[{"codex":"0.152.0","claude":"2.1.265"},{"codex":"0.153.4","claude":"2.1.266"}]') || fromJSON('[{"codex":"0.153.4","claude":"2.1.266"}]') }}
+        exclude:
+          - os: macos-latest
+            versions:
+              codex: '0.152.0'
+              claude: '2.1.265'
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4

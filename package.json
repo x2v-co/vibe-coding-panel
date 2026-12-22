@@ -41,6 +41,7 @@
     "react": "latest",
     "react-dom": "latest",
     "vite": "latest",
+    "werift": "^0.29.4",
     "ws": "^8.18.0"
   },
   "devDependencies": {
