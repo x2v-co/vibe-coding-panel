@@ -141,12 +141,13 @@ export class E2EESessionManager {
     };
   }
 
-  prune() {
+  prune(reserve = 0) {
     const cutoff = this.now() - this.sessionTtlMs;
     for (const [sid, session] of this.sessions) {
       if (session.lastUsedAt < cutoff) this.sessions.delete(sid);
     }
-    while (this.sessions.size >= this.maxSessions) {
+    const limit = Math.max(0, this.maxSessions - reserve);
+    while (this.sessions.size > limit) {
       const oldest = this.sessions.keys().next().value;
       if (!oldest) break;
       this.sessions.delete(oldest);
@@ -157,7 +158,7 @@ export class E2EESessionManager {
     if (!clientPub || typeof clientPub !== 'string') {
       throw Object.assign(new Error('Missing client ephemeral public key'), { status: 400, code: 'E2EE_INVALID_HANDSHAKE' });
     }
-    this.prune();
+    this.prune(1);
     const sessionId = toBase64Url(randomBytes(16));
     const serverEphemeral = await generateEphemeralKeyPair();
     const transcript = buildHandshakeTranscript({
@@ -346,7 +347,7 @@ export function installE2EERoutes(app, { manager, getApiPort }) {
       if (!res.headersSent) res.status(502).json({ code: 'E2EE_STREAM_UPSTREAM', error: 'Upstream SSE unavailable' });
       else if (!res.writableEnded) res.end();
     });
-    req.on('close', () => upstream.destroy());
+    res.on('close', () => { if (!res.writableEnded) upstream.destroy(); });
     upstream.end();
   });
 }

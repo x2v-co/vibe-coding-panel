@@ -75,9 +75,13 @@ test('E2EE identity persists to disk and rejects replayed frames', async () => {
     assert.equal(first.fingerprint.sha256, second.fingerprint.sha256);
     assert.equal(first.publicKeyB64, second.publicKeyB64);
 
-    const manager = new E2EESessionManager({ identity: first });
+    const manager = new E2EESessionManager({ identity: first, maxSessions: 2 });
     const clientEph = await generateEphemeralKeyPair();
     const hs = await manager.handshake({ connectorId: 'c1', clientPub: clientEph.publicKeyB64 });
+    const hs2 = await manager.handshake({ connectorId: 'c1', clientPub: clientEph.publicKeyB64 });
+    // At exact capacity (2/2), getSession must not evict the oldest active session.
+    assert.equal(manager.getSession(hs.sessionId).sessionId, hs.sessionId);
+    assert.equal(manager.getSession(hs2.sessionId).sessionId, hs2.sessionId);
     const transcript = buildHandshakeTranscript({
       connectorId: 'c1',
       sessionId: hs.sessionId,

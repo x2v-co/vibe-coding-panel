@@ -588,7 +588,8 @@ export class RelayEventSource {
             if (this.closed || controller.signal.aborted)
                 return;
             this.onerror?.(new Event('error'));
-            this.scheduleEncryptedRetry(controller);
+            if (e2eeState.state !== 'error')
+                this.scheduleEncryptedRetry(controller);
         }
     }
     scheduleEncryptedRetry(controller) {
