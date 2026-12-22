@@ -52,7 +52,7 @@ export function daemonPaths({ platform = process.platform, homeDir = homedir() }
 }
 
 export function renderLaunchdPlist({ nodePath, projectRoot, controller = false, logFile, envPath = process.env.PATH || '' }) {
-  const args = [nodePath, path.join(projectRoot, 'scripts', 'launch.mjs')];
+  const args = [nodePath, path.posix.join(projectRoot, 'scripts', 'launch.mjs')];
   if (controller) args.push('--controller');
   const envEntries = {
     PATH: envPath || '/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin',
@@ -95,7 +95,7 @@ export function renderLaunchdPlist({ nodePath, projectRoot, controller = false, 
 
 export function renderSystemdUnit({ nodePath, projectRoot, controller = false, logFile, envPath = process.env.PATH || '' }) {
   const quote = (value) => `"${String(value).replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`;
-  const args = [quote(nodePath), quote(path.join(projectRoot, 'scripts', 'launch.mjs'))];
+  const args = [quote(nodePath), quote(path.posix.join(projectRoot, 'scripts', 'launch.mjs'))];
   if (controller) args.push('--controller');
   return [
     '[Unit]',
@@ -119,7 +119,7 @@ export function renderSystemdUnit({ nodePath, projectRoot, controller = false, l
 }
 
 export function renderWindowsLauncher({ nodePath, projectRoot, controller = false, logFile = '' }) {
-  const script = path.join(projectRoot, 'scripts', 'launch.mjs');
+  const script = path.win32.join(projectRoot, 'scripts', 'launch.mjs');
   const inner = `"${nodePath}" "${script}"${controller ? ' --controller' : ''}${logFile ? ` >> "${logFile}" 2>&1` : ''}`;
   const escaped = inner.replace(/"/g, '""');
   return [
