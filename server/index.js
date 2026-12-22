@@ -32,6 +32,7 @@ import { releaseCacheHeaders } from './release-headers.js';
 import { ManagedClaude } from './managed-claude.js';
 import { ControllerHub } from './controller-hub.js';
 import { E2EESessionManager, installE2EERoutes, loadOrCreateE2EEIdentity } from './e2ee.js';
+import { P2PManager, installP2PRoutes } from './p2p.js';
 
 const app = express();
 const port = Number(process.env.PANEL_API_PORT || 8787);
@@ -66,11 +67,12 @@ const e2eeIdentity = await loadOrCreateE2EEIdentity(
   process.env.PANEL_E2EE_IDENTITY || path.join(path.dirname(pairingStore.filePath), 'e2ee-identity.json'),
 );
 const e2eeManager = new E2EESessionManager({ identity: e2eeIdentity });
+const p2pManager = new P2PManager({ e2eeManager, getApiPort: () => apiServer.address()?.port || port });
 const pairingAttempts = new Map();
 const nativeSessions = new NativeSessions();
 const codexRuntime = new CodexRuntime();
 const nativeReservations = new Set();
-process.once('exit', () => { nativeSessions.close(); codexRuntime.close(); });
+process.once('exit', () => { nativeSessions.close(); codexRuntime.close(); void p2pManager.closeAll(); });
 
 await pairingStore.init();
 
@@ -656,6 +658,8 @@ app.use('/api', async (req, res, next) => {
     res.status(500).json({ error: '无法验证设备授权' });
   }
 });
+
+installP2PRoutes(app, { p2pManager });
 
 app.use('/api', deduplication.middleware);
 

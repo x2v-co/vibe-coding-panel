@@ -8,7 +8,14 @@ const routeEvents = new EventTarget();
 const E2EE_PROTOCOL = 'vibe-e2ee-v1';
 const E2EE_VERSION = 1;
 const E2EE_REPLAY_WINDOW = 256;
+const P2P_CHUNK_SIZE = 32 * 1024;
+const P2P_MAX_CHUNKS = 640;
+const P2P_DEFAULT_ICE_SERVERS = [
+    { urls: 'stun:stun.l.google.com:19302' },
+    { urls: 'stun:stun.cloudflare.com:3478' },
+];
 const E2EE_BYPASS_PATHS = new Set(['/api/health', '/api/e2ee/handshake', '/api/relay-tickets', '/api/relay-authorize']);
+const P2P_RELAY_ONLY_PATHS = new Set(['/api/pair', '/api/p2p/offer']);
 const FINGERPRINT_ALPHABET = '23456789ABCDEFGHJKLMNPQRSTUVWXYZ';
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder();
@@ -18,15 +25,21 @@ let connector = '';
 let instanceId = '';
 let expectedFingerprint = '';
 let connectorSupportsE2EE = false;
+let connectorSupportsP2P = false;
 let selecting;
 let handshaking;
 let e2eeSession = null;
+let activeP2P = null;
+let p2pUpgrading;
+let p2pRetryAfter = 0;
 let provisioning = false;
 let lastProvision = 0;
 const e2eeState = {
     protocol: E2EE_PROTOCOL,
     state: 'idle',
     activeTransport: 'direct',
+    rtcState: 'idle',
+    rtcRoute: '',
     connectorId: '',
     sessionId: '',
     fingerprint: null,
@@ -36,6 +49,8 @@ const e2eeState = {
     cipher: 'AES-256-GCM',
     framesEncrypted: 0,
     framesDecrypted: 0,
+    p2pFramesSent: 0,
+    p2pFramesReceived: 0,
     error: '',
 };
 function publishE2EEState() {
@@ -195,15 +210,19 @@ async function performHandshake(origin) {
     const c2s = await subtle.deriveKey({ name: 'HKDF', hash: 'SHA-256', salt, info: textEncoder.encode(`${E2EE_PROTOCOL}:c2s`) }, hkdfKey, { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
     const s2c = await subtle.deriveKey({ name: 'HKDF', hash: 'SHA-256', salt, info: textEncoder.encode(`${E2EE_PROTOCOL}:s2c`) }, hkdfKey, { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
     const session = { origin, sessionId: data.sessionId, c2s, s2c, clientSeq: 0, serverMaxSeq: 0, serverSeen: new Set(), fingerprint };
+    if (activeP2P && activeP2P.sessionId !== session.sessionId)
+        activeP2P.close('idle');
     e2eeSession = session;
     e2eeState.state = 'active';
-    e2eeState.activeTransport = 'relay-e2ee';
+    e2eeState.activeTransport = activeP2P?.isOpen() ? 'p2p-e2ee' : 'relay-e2ee';
     e2eeState.connectorId = connector;
     e2eeState.sessionId = session.sessionId;
     e2eeState.fingerprint = fingerprint;
     e2eeState.pinned = true;
     e2eeState.error = '';
     publishE2EEState();
+    if (connectorSupportsP2P)
+        void maybeUpgradeP2P(origin, session);
     return session;
 }
 async function ensureE2EESession(origin, forceRenew = false) {
@@ -241,6 +260,320 @@ async function ensureE2EESession(origin, forceRenew = false) {
     }
     finally {
         handshaking = undefined;
+    }
+}
+function resolveClientIceServers() {
+    const custom = globalThis.__VIBE_P2P_ICE_SERVERS__;
+    if (Array.isArray(custom))
+        return custom;
+    return P2P_DEFAULT_ICE_SERVERS;
+}
+function detectRtcRoute(sdp) {
+    if (/typ relay\b/.test(sdp))
+        return 'relay';
+    if (/typ srflx\b/.test(sdp))
+        return 'nat';
+    return 'lan';
+}
+function sendP2PChunked(channel, msg) {
+    const serialized = JSON.stringify(msg);
+    if (serialized.length <= P2P_CHUNK_SIZE) {
+        channel.send(serialized);
+        return;
+    }
+    const id = String(msg.id || `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`);
+    const total = Math.ceil(serialized.length / P2P_CHUNK_SIZE);
+    for (let idx = 0; idx < total; idx += 1) {
+        channel.send(JSON.stringify({ t: 'chunk', id, idx, total, data: serialized.slice(idx * P2P_CHUNK_SIZE, (idx + 1) * P2P_CHUNK_SIZE) }));
+    }
+}
+function waitForClientIceGathering(pc, timeoutMs = 2500) {
+    if (pc.iceGatheringState === 'complete')
+        return Promise.resolve();
+    return new Promise((resolve) => {
+        let settled = false;
+        const finish = () => {
+            if (settled)
+                return;
+            settled = true;
+            clearTimeout(timer);
+            pc.removeEventListener?.('icegatheringstatechange', onChange);
+            resolve();
+        };
+        const onChange = () => { if (pc.iceGatheringState === 'complete')
+            finish(); };
+        const timer = setTimeout(finish, timeoutMs);
+        pc.addEventListener?.('icegatheringstatechange', onChange);
+    });
+}
+function createP2PConnection(sessionId, pc, channel) {
+    const pendingRpcs = new Map();
+    const activeSses = new Map();
+    const chunkBuckets = new Map();
+    let closed = false;
+    let seqId = 0;
+    let awaitingPong;
+    const failAll = (reason) => {
+        if (closed)
+            return;
+        closed = true;
+        clearInterval(pingTimer);
+        clearTimeout(awaitingPong);
+        if (activeP2P === conn)
+            activeP2P = null;
+        if (reason === 'fallback') {
+            p2pRetryAfter = Date.now() + 30000;
+            e2eeState.rtcState = 'fallback';
+            e2eeState.rtcRoute = '';
+            if (e2eeState.state === 'active')
+                e2eeState.activeTransport = 'relay-e2ee';
+            publishE2EEState();
+        }
+        const err = Object.assign(new Error('WebRTC P2P disconnected; falling back to E2EE Relay'), { p2pFallback: true });
+        for (const entry of pendingRpcs.values())
+            entry.reject(err);
+        pendingRpcs.clear();
+        for (const handlers of activeSses.values())
+            handlers.onError();
+        activeSses.clear();
+        try {
+            channel.close();
+        }
+        catch { /* ignore */ }
+        try {
+            pc.close();
+        }
+        catch { /* ignore */ }
+    };
+    const pingTimer = setInterval(() => {
+        if (closed || channel.readyState !== 'open')
+            return;
+        try {
+            sendP2PChunked(channel, { t: 'ping', ts: Date.now() });
+            clearTimeout(awaitingPong);
+            awaitingPong = setTimeout(() => failAll('fallback'), 4000);
+        }
+        catch {
+            failAll('fallback');
+        }
+    }, 8000);
+    if (typeof pingTimer.unref === 'function') {
+        pingTimer.unref();
+    }
+    const handleMessage = (raw) => {
+        let msg = null;
+        try {
+            const text = typeof raw === 'string' ? raw : raw instanceof ArrayBuffer ? textDecoder.decode(new Uint8Array(raw)) : String(raw);
+            const parsed = JSON.parse(text);
+            if (parsed.t === 'chunk') {
+                const id = String(parsed.id || '');
+                const idx = Number(parsed.idx);
+                const total = Number(parsed.total);
+                const data = parsed.data;
+                if (!id || !Number.isInteger(idx) || !Number.isInteger(total) || total < 1 || total > P2P_MAX_CHUNKS || idx < 0 || idx >= total || typeof data !== 'string')
+                    return;
+                let bucket = chunkBuckets.get(id);
+                if (!bucket) {
+                    bucket = { total, parts: new Array(total), received: 0 };
+                    chunkBuckets.set(id, bucket);
+                }
+                if (bucket.parts[idx] === undefined) {
+                    bucket.parts[idx] = data;
+                    bucket.received += 1;
+                }
+                if (bucket.received < bucket.total)
+                    return;
+                chunkBuckets.delete(id);
+                msg = JSON.parse(bucket.parts.join(''));
+            }
+            else {
+                msg = parsed;
+            }
+        }
+        catch {
+            return;
+        }
+        if (!msg)
+            return;
+        e2eeState.p2pFramesReceived += 1;
+        publishE2EEState();
+        if (msg.t === 'pong') {
+            clearTimeout(awaitingPong);
+            return;
+        }
+        const id = String(msg.id || '');
+        if (msg.t === 'rpc-res') {
+            const pending = pendingRpcs.get(id);
+            if (!pending)
+                return;
+            pendingRpcs.delete(id);
+            pending.resolve(msg.frame);
+        }
+        else if (msg.t === 'rpc-err') {
+            const pending = pendingRpcs.get(id);
+            if (!pending)
+                return;
+            pendingRpcs.delete(id);
+            const error = Object.assign(new Error(String(msg.error || 'P2P RPC failed')), {
+                status: Number(msg.status || 400),
+                code: String(msg.code || 'E2EE_RPC_FAILED'),
+            });
+            pending.reject(error);
+        }
+        else if (msg.t === 'sse-frame') {
+            activeSses.get(id)?.onFrame(msg.frame);
+        }
+        else if (msg.t === 'sse-end') {
+            const sse = activeSses.get(id);
+            activeSses.delete(id);
+            sse?.onEnd();
+        }
+        else if (msg.t === 'sse-err') {
+            const sse = activeSses.get(id);
+            activeSses.delete(id);
+            sse?.onError();
+        }
+    };
+    channel.onmessage = (event) => handleMessage(event.data);
+    channel.onclose = () => failAll('fallback');
+    channel.onerror = () => failAll('fallback');
+    pc.oniceconnectionstatechange = () => {
+        if (['failed', 'disconnected', 'closed'].includes(pc.iceConnectionState))
+            failAll('fallback');
+    };
+    const conn = {
+        sessionId,
+        pc,
+        channel,
+        isOpen: () => !closed && channel.readyState === 'open',
+        sendRpc: (frame, signal) => new Promise((resolve, reject) => {
+            if (closed || channel.readyState !== 'open') {
+                reject(Object.assign(new Error('P2P channel not open'), { p2pFallback: true }));
+                return;
+            }
+            const id = `r-${++seqId}`;
+            const onAbort = () => {
+                pendingRpcs.delete(id);
+                reject(signal.reason || new DOMException('Aborted', 'AbortError'));
+            };
+            if (signal.aborted) {
+                onAbort();
+                return;
+            }
+            signal.addEventListener('abort', onAbort, { once: true });
+            pendingRpcs.set(id, {
+                resolve: (resFrame) => { signal.removeEventListener('abort', onAbort); resolve(resFrame); },
+                reject: (err) => { signal.removeEventListener('abort', onAbort); reject(err); },
+            });
+            try {
+                sendP2PChunked(channel, { t: 'rpc', id, frame });
+                e2eeState.p2pFramesSent += 1;
+                publishE2EEState();
+            }
+            catch {
+                pendingRpcs.delete(id);
+                signal.removeEventListener('abort', onAbort);
+                failAll('fallback');
+                reject(Object.assign(new Error('P2P send failed'), { p2pFallback: true }));
+            }
+        }),
+        openSse: (frame, handlers) => {
+            const id = `s-${++seqId}`;
+            if (closed || channel.readyState !== 'open') {
+                queueMicrotask(() => handlers.onError());
+                return () => { };
+            }
+            activeSses.set(id, handlers);
+            try {
+                sendP2PChunked(channel, { t: 'sse-open', id, frame });
+                e2eeState.p2pFramesSent += 1;
+                publishE2EEState();
+            }
+            catch {
+                activeSses.delete(id);
+                failAll('fallback');
+                queueMicrotask(() => handlers.onError());
+                return () => { };
+            }
+            return () => {
+                if (!activeSses.delete(id))
+                    return;
+                if (!closed && channel.readyState === 'open') {
+                    try {
+                        sendP2PChunked(channel, { t: 'sse-close', id });
+                    }
+                    catch { /* ignore */ }
+                }
+            };
+        },
+        close: (reason = 'idle') => failAll(reason),
+    };
+    return conn;
+}
+async function maybeUpgradeP2P(origin, session) {
+    if (!connectorSupportsP2P || Date.now() < p2pRetryAfter)
+        return null;
+    if (typeof globalThis.RTCPeerConnection !== 'function') {
+        e2eeState.rtcState = 'unavailable';
+        publishE2EEState();
+        return null;
+    }
+    if (activeP2P?.isOpen() && activeP2P.sessionId === session.sessionId)
+        return activeP2P;
+    if (p2pUpgrading)
+        return p2pUpgrading;
+    p2pUpgrading = (async () => {
+        e2eeState.rtcState = 'connecting';
+        publishE2EEState();
+        const pc = new globalThis.RTCPeerConnection({ iceServers: resolveClientIceServers() });
+        try {
+            const channel = pc.createDataChannel('vibe-p2p', { ordered: true });
+            const opened = new Promise((resolve, reject) => {
+                const timer = setTimeout(() => reject(new Error('WebRTC DataChannel timeout')), 6000);
+                channel.onopen = () => { clearTimeout(timer); resolve(); };
+                channel.onerror = () => { clearTimeout(timer); reject(new Error('WebRTC DataChannel error')); };
+                channel.onclose = () => { clearTimeout(timer); reject(new Error('WebRTC DataChannel closed')); };
+            });
+            const offer = await pc.createOffer();
+            await pc.setLocalDescription(offer);
+            await waitForClientIceGathering(pc, 2500);
+            const localSdp = pc.localDescription?.sdp || offer.sdp || '';
+            const answerRes = await sendEncryptedRpc(origin, '/api/p2p/offer', 'POST', new Headers({ 'Content-Type': 'application/json' }), { bodyText: JSON.stringify({ sessionId: session.sessionId, sdp: localSdp }) }, AbortSignal.timeout(8000), false, true);
+            if (!answerRes.ok)
+                throw new Error(`P2P offer rejected (${answerRes.status})`);
+            const answer = await answerRes.json();
+            if (!answer?.sdp)
+                throw new Error('Invalid P2P answer SDP');
+            await pc.setRemoteDescription({ type: 'answer', sdp: answer.sdp });
+            await opened;
+            const conn = createP2PConnection(session.sessionId, pc, channel);
+            activeP2P?.close('idle');
+            activeP2P = conn;
+            e2eeState.rtcState = 'open';
+            e2eeState.rtcRoute = detectRtcRoute(answer.sdp);
+            e2eeState.activeTransport = 'p2p-e2ee';
+            publishE2EEState();
+            return conn;
+        }
+        catch {
+            try {
+                pc.close();
+            }
+            catch { /* ignore */ }
+            p2pRetryAfter = Date.now() + 30000;
+            e2eeState.rtcState = 'fallback';
+            e2eeState.rtcRoute = '';
+            if (e2eeState.state === 'active')
+                e2eeState.activeTransport = 'relay-e2ee';
+            publishE2EEState();
+            return null;
+        }
+    })();
+    try {
+        return await p2pUpgrading;
+    }
+    finally {
+        p2pUpgrading = undefined;
     }
 }
 function shouldUseE2EE() {
@@ -291,6 +624,7 @@ async function choose(exclude = '') {
                     paired: health.paired === true,
                     instanceId: String(health.instanceId || ''),
                     e2eeEnabled: health.e2ee?.enabled === true,
+                    p2pEnabled: health.e2ee?.p2p === true,
                 };
             }
             catch {
@@ -308,8 +642,11 @@ async function choose(exclude = '') {
         active = chosen.origin;
         instanceId = chosen.instanceId;
         connectorSupportsE2EE = chosen.e2eeEnabled;
-        if (changed)
+        connectorSupportsP2P = chosen.p2pEnabled;
+        if (changed) {
             e2eeSession = null;
+            activeP2P?.close('idle');
+        }
         remember(`vibe-relay-node:${connector}`, active);
         if (changed)
             routeEvents.dispatchEvent(new Event('change'));
@@ -388,10 +725,51 @@ export async function initializeRelayTransport() {
     }
     catch { /* Legacy Relay and direct/local servers retain their old behavior. */ }
 }
-async function sendEncryptedRpc(origin, input, method, headers, encodedBody, signal, forceRenew = false) {
+function buildResponseFromDecrypted(decrypted) {
+    const responseHeaders = new Headers();
+    for (const [k, v] of Object.entries(decrypted.headers || {})) {
+        if (Array.isArray(v)) {
+            for (const item of v)
+                responseHeaders.append(k, String(item));
+        }
+        else if (v !== undefined) {
+            responseHeaders.set(k, String(v));
+        }
+    }
+    const status = Number(decrypted.status || 200);
+    const bodyBytes = [204, 205, 304].includes(status) ? null : fromBase64(String(decrypted.bodyBase64 || ''));
+    return new Response(bodyBytes, { status, headers: responseHeaders });
+}
+async function sendEncryptedRpc(origin, input, method, headers, encodedBody, signal, forceRenew = false, forceRelay = false) {
     const session = await ensureE2EESession(origin, forceRenew);
     if (!session)
         throw new Error('E2EE session unavailable');
+    const pathname = input.split('?')[0];
+    if (!forceRelay && !P2P_RELAY_ONLY_PATHS.has(pathname) && activeP2P?.isOpen() && activeP2P.sessionId === session.sessionId) {
+        try {
+            const p2pFrame = await encryptFrame(session, {
+                method,
+                path: input,
+                headers: serializeHeaders(headers),
+                ...encodedBody,
+            });
+            const encryptedResponse = await activeP2P.sendRpc(p2pFrame, signal);
+            const decrypted = await decryptFrame(session, encryptedResponse);
+            return buildResponseFromDecrypted(decrypted);
+        }
+        catch (error) {
+            const err = error;
+            if (err?.status === 410 && err?.code === 'E2EE_SESSION_EXPIRED' && !forceRenew) {
+                return sendEncryptedRpc(origin, input, method, headers, encodedBody, signal, true, true);
+            }
+            if (!err?.p2pFallback)
+                throw error;
+            // Seamless fallback to E2EE Relay on WebRTC drop or UDP blackhole.
+        }
+    }
+    else if (!forceRelay && connectorSupportsP2P && !activeP2P?.isOpen()) {
+        void maybeUpgradeP2P(origin, session);
+    }
     const frame = await encryptFrame(session, {
         method,
         path: input,
@@ -417,7 +795,7 @@ async function sendEncryptedRpc(origin, input, method, headers, encodedBody, sig
     if (outer.status === 410 && !forceRenew) {
         const errPayload = await outer.clone().json().catch(() => null);
         if (errPayload?.code === 'E2EE_SESSION_EXPIRED') {
-            return sendEncryptedRpc(origin, input, method, headers, encodedBody, signal, true);
+            return sendEncryptedRpc(origin, input, method, headers, encodedBody, signal, true, forceRelay);
         }
     }
     const contentType = outer.headers.get('content-type') || '';
@@ -426,19 +804,7 @@ async function sendEncryptedRpc(origin, input, method, headers, encodedBody, sig
     }
     const encryptedResponse = await outer.json();
     const decrypted = await decryptFrame(session, encryptedResponse);
-    const responseHeaders = new Headers();
-    for (const [k, v] of Object.entries(decrypted.headers || {})) {
-        if (Array.isArray(v)) {
-            for (const item of v)
-                responseHeaders.append(k, String(item));
-        }
-        else if (v !== undefined) {
-            responseHeaders.set(k, String(v));
-        }
-    }
-    const status = Number(decrypted.status || 200);
-    const bodyBytes = [204, 205, 304].includes(status) ? null : fromBase64(String(decrypted.bodyBase64 || ''));
-    return new Response(bodyBytes, { status, headers: responseHeaders });
+    return buildResponseFromDecrypted(decrypted);
 }
 export async function apiFetch(input, init = {}) {
     if (!active || !input.startsWith('/api/'))
@@ -489,6 +855,7 @@ export async function apiFetch(input, init = {}) {
         const health = await response.clone().json();
         instanceId = String(health.instanceId || '');
         connectorSupportsE2EE = health.e2ee?.enabled === true;
+        connectorSupportsP2P = health.e2ee?.p2p === true;
         if (health.paired)
             void provision();
     }
@@ -505,6 +872,7 @@ export class RelayEventSource {
     onerror = null;
     stream;
     abortController;
+    closeP2PStream;
     closed = false;
     path;
     retry;
@@ -515,6 +883,8 @@ export class RelayEventSource {
             return;
         this.stream?.close();
         this.abortController?.abort();
+        this.closeP2PStream?.();
+        this.closeP2PStream = undefined;
         clearTimeout(this.retry);
         if (active && shouldUseE2EE()) {
             void this.openEncrypted();
@@ -546,6 +916,33 @@ export class RelayEventSource {
             if (!session || this.closed || controller.signal.aborted)
                 return;
             const frame = await encryptFrame(session, { path: this.path });
+            if (activeP2P?.isOpen() && activeP2P.sessionId === session.sessionId) {
+                this.closeP2PStream = activeP2P.openSse(frame, {
+                    onFrame: (encrypted) => {
+                        void decryptFrame(session, encrypted).then((decrypted) => {
+                            if (!this.closed && typeof decrypted?.data === 'string') {
+                                this.onmessage?.(new MessageEvent('message', { data: decrypted.data }));
+                            }
+                        }).catch(() => {
+                            if (!this.closed)
+                                this.scheduleEncryptedRetry(controller);
+                        });
+                    },
+                    onEnd: () => {
+                        this.closeP2PStream = undefined;
+                        if (!this.closed && !controller.signal.aborted)
+                            this.scheduleEncryptedRetry(controller);
+                    },
+                    onError: () => {
+                        this.closeP2PStream = undefined;
+                        if (!this.closed && !controller.signal.aborted) {
+                            this.onerror?.(new Event('error'));
+                            this.scheduleEncryptedRetry(controller);
+                        }
+                    },
+                });
+                return;
+            }
             const response = await raw(active, '/api/e2ee/stream', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json', 'X-Vibe-E2EE-Session': session.sessionId },
@@ -609,6 +1006,8 @@ export class RelayEventSource {
         clearTimeout(this.retry);
         this.stream?.close();
         this.abortController?.abort();
+        this.closeP2PStream?.();
+        this.closeP2PStream = undefined;
         routeEvents.removeEventListener('change', this.reconnect);
     }
 }

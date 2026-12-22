@@ -52,7 +52,7 @@ export async function loadOrCreateE2EEIdentity(filePath) {
   return created;
 }
 
-function safeInternalPath(rawPath) {
+export function safeInternalPath(rawPath) {
   const value = String(rawPath || '');
   if (!value.startsWith('/api/') || value.startsWith('/api/e2ee/') || value === '/api/e2ee' || /[\r\n]/.test(value)) {
     throw Object.assign(new Error('Invalid internal E2EE request path'), { status: 400, code: 'E2EE_INVALID_PATH' });
@@ -60,7 +60,7 @@ function safeInternalPath(rawPath) {
   return value;
 }
 
-function buildInternalHeaders(outerReq, innerHeaders = {}, apiPort) {
+export function buildInternalHeaders(outerReq, innerHeaders = {}, apiPort) {
   const headers = {};
   for (const [key, value] of Object.entries(innerHeaders || {})) {
     const lower = key.toLowerCase();
@@ -79,7 +79,7 @@ function buildInternalHeaders(outerReq, innerHeaders = {}, apiPort) {
   return headers;
 }
 
-function dispatchLocalHttp({ apiPort, method, path: targetPath, headers, bodyBytes, onAbort }) {
+export function dispatchLocalHttp({ apiPort, method, path: targetPath, headers, bodyBytes, onAbort }) {
   return new Promise((resolve, reject) => {
     let settled = false;
     const finish = (fn, value) => {
@@ -131,6 +131,7 @@ export class E2EESessionManager {
   publicInfo() {
     return {
       enabled: true,
+      p2p: true,
       protocol: E2EE_PROTOCOL,
       version: E2EE_VERSION,
       fingerprint: this.identity.fingerprint.shortCode,
