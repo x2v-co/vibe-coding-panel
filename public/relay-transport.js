@@ -336,6 +336,7 @@ function createP2PConnection(sessionId, pc, channel) {
         for (const handlers of activeSses.values())
             handlers.onError();
         activeSses.clear();
+        chunkBuckets.clear();
         try {
             channel.close();
         }
@@ -374,6 +375,11 @@ function createP2PConnection(sessionId, pc, channel) {
                     return;
                 let bucket = chunkBuckets.get(id);
                 if (!bucket) {
+                    if (chunkBuckets.size >= 32) {
+                        const oldest = chunkBuckets.keys().next().value;
+                        if (oldest)
+                            chunkBuckets.delete(oldest);
+                    }
                     bucket = { total, parts: new Array(total), received: 0 };
                     chunkBuckets.set(id, bucket);
                 }
@@ -740,7 +746,7 @@ function buildResponseFromDecrypted(decrypted) {
     const bodyBytes = [204, 205, 304].includes(status) ? null : fromBase64(String(decrypted.bodyBase64 || ''));
     return new Response(bodyBytes, { status, headers: responseHeaders });
 }
-async function sendEncryptedRpc(origin, input, method, headers, encodedBody, signal, forceRenew = false, forceRelay = false) {
+async function sendEncryptedRpc(origin, input, method, headers, encodedBody, signal, forceRenew = false, forceRelay = false, allowP2PFallbackReplay = true) {
     const session = await ensureE2EESession(origin, forceRenew);
     if (!session)
         throw new Error('E2EE session unavailable');
@@ -760,9 +766,9 @@ async function sendEncryptedRpc(origin, input, method, headers, encodedBody, sig
         catch (error) {
             const err = error;
             if (err?.status === 410 && err?.code === 'E2EE_SESSION_EXPIRED' && !forceRenew) {
-                return sendEncryptedRpc(origin, input, method, headers, encodedBody, signal, true, true);
+                return sendEncryptedRpc(origin, input, method, headers, encodedBody, signal, true, true, allowP2PFallbackReplay);
             }
-            if (!err?.p2pFallback)
+            if (!err?.p2pFallback || !allowP2PFallbackReplay)
                 throw error;
             // Seamless fallback to E2EE Relay on WebRTC drop or UDP blackhole.
         }
@@ -829,7 +835,7 @@ export async function apiFetch(input, init = {}) {
     const shouldEncrypt = !E2EE_BYPASS_PATHS.has(pathname) && shouldUseE2EE();
     const encodedBody = shouldEncrypt ? await encodeRequestBody(init.body) : {};
     const execute = (origin) => shouldEncrypt
-        ? sendEncryptedRpc(origin, input, method, requestHeaders, encodedBody, requestSignal())
+        ? sendEncryptedRpc(origin, input, method, requestHeaders, encodedBody, requestSignal(), false, false, !mutation || !noReplay)
         : raw(origin, input, { ...options, signal: requestSignal() });
     let response;
     let failure;

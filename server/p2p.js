@@ -177,6 +177,9 @@ export class P2PManager {
         if (msg.t === 'rpc') {
           const id = String(msg.id || '');
           try {
+            if (msg.frame?.sid !== sessionId) {
+              throw Object.assign(new Error('P2P frame session mismatch'), { status: 403, code: 'P2P_SESSION_MISMATCH' });
+            }
             const { session, payload } = await this.e2eeManager.decryptClientFrame(msg.frame);
             const method = String(payload.method || 'GET').toUpperCase();
             if (!['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD'].includes(method)) {
@@ -227,6 +230,9 @@ export class P2PManager {
         if (msg.t === 'sse-open') {
           const id = String(msg.id || '');
           try {
+            if (msg.frame?.sid !== sessionId) {
+              throw Object.assign(new Error('P2P stream session mismatch'), { status: 403, code: 'P2P_SESSION_MISMATCH' });
+            }
             const { session, payload } = await this.e2eeManager.decryptClientFrame(msg.frame);
             const targetPath = safeInternalPath(payload.path);
             const apiPort = this.getApiPort();

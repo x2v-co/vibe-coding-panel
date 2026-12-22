@@ -91,6 +91,10 @@ test('WebRTC DataChannel P2P upgrades in background, bypasses Relay for large RP
     assert.ok(req.headers['x-forwarded-for'], 'P2P request must preserve non-loopback header');
     res.json({ len: req.body.blob.length, prefix: req.body.blob.slice(0, 12) });
   });
+  localApp.post('/api/desktop-controller/command', (_req, res) => {
+    // Deliberately stall so we can simulate an abrupt P2P drop mid-flight.
+    setTimeout(() => { if (!res.writableEnded) res.json({ ok: true }); }, 1500);
+  });
   localApp.get('/api/jobs/p2p-job/events', (_req, res) => {
     res.setHeader('Content-Type', 'text/event-stream');
     res.setHeader('Cache-Control', 'no-cache');
@@ -182,12 +186,19 @@ test('WebRTC DataChannel P2P upgrades in background, bypasses Relay for large RP
     assert.ok(globalThis.__VIBE_E2EE_STATE__.p2pFramesSent >= 2);
     assert.ok(globalThis.__VIBE_E2EE_STATE__.p2pFramesReceived >= 2);
 
-    // Simulate abrupt UDP/network loss by closing server-side P2P peers; next call must seamlessly fall back to E2EE Relay.
+    // Simulate abrupt UDP/network loss mid-flight on a noReplay controller command:
+    // it must reject rather than replaying onto Relay, while subsequent calls fall back cleanly to E2EE Relay.
+    const inFlightNoReplay = transport.apiFetch('/api/desktop-controller/command', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'send' }),
+    }).then(() => null, (error) => error);
+    await new Promise((r) => setTimeout(r, 80));
     await p2pManager.closeAll();
-    const fallbackDeadline = Date.now() + 3000;
-    while (globalThis.__VIBE_E2EE_STATE__.activeTransport === 'p2p-e2ee' && Date.now() < fallbackDeadline) {
-      await new Promise((r) => setTimeout(r, 50));
-    }
+    const noReplayErr = await inFlightNoReplay;
+    assert.ok(noReplayErr instanceof Error && /falling back to E2EE Relay|P2P/.test(noReplayErr.message));
+    assert.equal(relayRpcCount, rpcCountBeforeP2P, 'noReplay controller command must NEVER auto-replay to Relay on P2P drop');
+
     const fallbackRes = await transport.apiFetch('/api/echo', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
