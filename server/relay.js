@@ -33,7 +33,7 @@ function connectorIdFrom(req) {
 
 function forwardedHeaders(req) {
   const headers = {};
-  for (const name of ['accept', 'content-type', 'last-event-id', 'user-agent', 'x-vibe-request-id', 'x-vibe-instance-id']) {
+  for (const name of ['accept', 'content-type', 'last-event-id', 'user-agent', 'x-vibe-request-id', 'x-vibe-instance-id', 'x-vibe-e2ee-session']) {
     if (req.headers[name]) headers[name] = req.headers[name];
   }
   const device = deviceToken(req.headers.cookie);
@@ -125,7 +125,7 @@ export function createRelayServer(options = {}) {
     }
     if (req.method === 'OPTIONS') {
       res.set('Access-Control-Allow-Methods', 'GET, POST, DELETE, OPTIONS');
-      res.set('Access-Control-Allow-Headers', 'Content-Type, X-Vibe-Connector-Id, X-Vibe-Request-Id, X-Vibe-Instance-Id, Last-Event-ID');
+      res.set('Access-Control-Allow-Headers', 'Content-Type, X-Vibe-Connector-Id, X-Vibe-Request-Id, X-Vibe-Instance-Id, X-Vibe-E2EE-Session, Last-Event-ID');
       res.set('Access-Control-Max-Age', '600');
       return res.sendStatus(204);
     }
@@ -229,7 +229,7 @@ export function createRelayServer(options = {}) {
       else res.end();
       audit({ event: 'request_timeout' });
       if (connector.readyState === WebSocket.OPEN) connector.send(JSON.stringify({ type: 'cancel', requestId }));
-    }, req.path.endsWith('/events') ? streamTimeoutMs : requestTimeoutMs);
+    }, req.path.endsWith('/events') || req.path === '/e2ee/stream' ? streamTimeoutMs : requestTimeoutMs);
 
     // Kept only in memory for this request, so the response can be attributed
     // to anonymous daily metrics (see relay-metrics.js).

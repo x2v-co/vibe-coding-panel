@@ -11,6 +11,7 @@ import { probeAgentProviders } from '../server/agent-providers.js';
 const apiPort = Number(process.env.PANEL_API_PORT || 8787);
 const { origins, publicOrigin } = connectorRelayConfig();
 const stateFile = process.env.PANEL_RELAY_STATE || path.join(homedir(), '.vibe-panel', 'relay.json');
+const statusFile = process.env.PANEL_CONNECTOR_STATUS_FILE || path.join(path.dirname(stateFile), 'connector-status.json');
 const uplinks = [];
 let stopped = false;
 let serverProcess;
@@ -68,8 +69,23 @@ async function printPairingUrl(mobileUrl) {
         } catch (error) {
           process.stderr.write(`无法生成终端二维码：${error.message}\n`);
         }
+        if (payload.e2eeFingerprint) {
+          process.stdout.write(`E2EE 安全指纹：${payload.e2eeFingerprint}（在浏览器 Console 输入 window.__VIBE_E2EE_STATE__ 核对）\n`);
+        }
         process.stdout.write(`配对码：${payload.code}（10 分钟内有效，只能使用一次）\n`);
-        process.stdout.write('请保持这个窗口运行；关闭窗口后手机会断开。\n\n');
+        process.stdout.write('请保持这个窗口运行；或使用 npm run daemon:install 转为系统后台常驻。\n\n');
+        try {
+          await mkdir(path.dirname(statusFile), { recursive: true });
+          await writeFile(statusFile, `${JSON.stringify({
+            pid: process.pid,
+            apiPort,
+            mobileUrl,
+            pairingUrl: payload.pairingUrl,
+            e2eeFingerprint: payload.e2eeFingerprint || '',
+            mode: process.env.PANEL_DESKTOP_CONTROLLER === '1' ? 'controller' : 'panel',
+            startedAt: new Date().toISOString(),
+          }, null, 2)}\n`, { mode: 0o600 });
+        } catch { /* Status snapshot is best-effort for daemon inspection. */ }
         return;
       }
     } catch {

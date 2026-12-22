@@ -10,6 +10,10 @@ if (process.argv.includes('--setup-voice')) {
   await import('./setup-voice.mjs');
   process.exit(process.exitCode || 0);
 }
+if (process.argv.includes('--daemon')) {
+  await import('./daemon.mjs');
+  process.exit(process.exitCode || 0);
+}
 const require = createRequire(import.meta.url);
 const json = process.argv.includes('--json');
 const doctor = process.argv.includes('--doctor');

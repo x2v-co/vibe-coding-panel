@@ -31,6 +31,7 @@ import { LiveSpeech } from './live-speech.js';
 import { releaseCacheHeaders } from './release-headers.js';
 import { ManagedClaude } from './managed-claude.js';
 import { ControllerHub } from './controller-hub.js';
+import { E2EESessionManager, installE2EERoutes, loadOrCreateE2EEIdentity } from './e2ee.js';
 
 const app = express();
 const port = Number(process.env.PANEL_API_PORT || 8787);
@@ -61,6 +62,10 @@ const terminalStatuses = new Set(['completed', 'failed', 'stopped']);
 const pairingStore = new PairingStore({
   filePath: process.env.PANEL_DEVICE_STORE || path.join(homedir(), '.vibe-panel', 'devices.json'),
 });
+const e2eeIdentity = await loadOrCreateE2EEIdentity(
+  process.env.PANEL_E2EE_IDENTITY || path.join(path.dirname(pairingStore.filePath), 'e2ee-identity.json'),
+);
+const e2eeManager = new E2EESessionManager({ identity: e2eeIdentity });
 const pairingAttempts = new Map();
 const nativeSessions = new NativeSessions();
 const codexRuntime = new CodexRuntime();
@@ -69,7 +74,7 @@ process.once('exit', () => { nativeSessions.close(); codexRuntime.close(); });
 
 await pairingStore.init();
 
-app.use(express.json({ limit: '12mb' }));
+app.use(express.json({ limit: '14mb', type: ['application/json', 'application/vnd.vibe-e2ee+json'] }));
 
 function requestUsesHttps(req) {
   if (req.secure) return true;
@@ -541,9 +546,11 @@ app.get('/api/health', async (req, res) => {
     connector: connectorRelease,
     instanceId: deduplication.instanceId,
     speech: speechConfiguration(),
+    e2ee: e2eeManager.publicInfo(),
   });
 });
 
+installE2EERoutes(app, { manager: e2eeManager, getApiPort: () => apiServer.address()?.port || port });
 installRelayAuthorization(app, { store: pairingStore, origins: connectorRelayConfig().origins, setCookie: setDeviceCookie });
 
 app.post('/api/pair', async (req, res) => {
@@ -567,7 +574,8 @@ app.post('/api/pairing-codes', (req, res) => {
     const pairing = pairingStore.createCode();
     const pairingUrl = new URL(publicUrl);
     pairingUrl.searchParams.set('pair', pairing.code);
-    res.status(201).json({ ...pairing, pairingUrl: pairingUrl.toString() });
+    pairingUrl.searchParams.set('fp', e2eeIdentity.fingerprint.shortCode);
+    res.status(201).json({ ...pairing, e2eeFingerprint: e2eeIdentity.fingerprint.shortCode, pairingUrl: pairingUrl.toString() });
   } catch (error) {
     res.status(400).json({ error: error.message || '无法生成配对码' });
   }
